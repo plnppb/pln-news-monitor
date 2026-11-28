@@ -63,6 +63,22 @@ function regionTextFor(a) {
   return (a.title + ' ' + src + (PAPUA_OUTLET_RE.test(src) ? ' papua' : '')).toLowerCase();
 }
 
+// Gerbang wilayah untuk SEMUA jalur (Google News, NewsAPI, feed, Reddit, YouTube).
+// Kata kunci umum seperti "tersengat listrik" atau "listrik" tidak memuat nama daerah, jadi tanpa
+// gerbang ini berita dari Jawa ikut masuk. Lolos kalau: menyebut wilayah Papua, atau menyebut PLN
+// secara harfiah (isu nasional PLN tetap relevan; AI yang menandai cakupannya), atau berasal dari media Papua.
+function srcName(a) { return typeof a.source === 'string' ? a.source : ((a.source && a.source.name) || ''); }
+function matchArticle(a, keywords) {
+  const text = (String(a.title || '') + ' ' + String(a.description || '')).toLowerCase();
+  const rt = regionTextFor(a);
+  if (!keywordMatch(text, keywords, rt)) return false;
+  const gateText = a.origin_api === 'googlenews' ? String(a.title || '').toLowerCase() : text;
+  const src = srcName(a);
+  return matchesPapuaRegion(rt != null ? rt : text)
+    || /(^|[^a-z])pln([^a-z]|$)|persero/.test(gateText)
+    || PAPUA_OUTLET_RE.test(src) || /papua/i.test(src);
+}
+
 async function fetchUrl(urlStr) {
   return new Promise((resolve, reject) => {
     const url = new URL(urlStr);
@@ -354,7 +370,7 @@ function dedupTitleKey(t) {
   return x.replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
 }
 function dedupSourceKey(s) {
-  return String(s || '').toLowerCase().replace(/berita terkini|terkini|terbaru|\.com|\.id|\.co\.id|www\./g, '').replace(/[^a-z0-9]/g, '');
+  return String(s || '').toLowerCase().replace(/berita terkini|terkini|terbaru|\.com|\.id|\.co\.id|\.net|\.org|www\./g, '').replace(/[^a-z0-9]/g, '');
 }
 function sameOutlet(a, b) { return !!a && !!b && (a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0); }
 
@@ -561,10 +577,7 @@ module.exports = async function handler(req, res) {
       let combined = redditRes.articles;
       const rawTotal = combined.length;
 
-      combined = combined.filter(a => {
-        const text = (a.title + ' ' + a.description).toLowerCase();
-        return keywordMatch(text, keywords, regionTextFor(a));
-      });
+      combined = combined.filter(a => matchArticle(a, keywords));
       const afterKeywordFilter = combined.length;
 
       const seenUrls = new Set();
@@ -655,10 +668,7 @@ module.exports = async function handler(req, res) {
       let combined = ytRes.articles;
       const rawTotal = combined.length;
 
-      combined = combined.filter(a => {
-        const text = (a.title + ' ' + a.description).toLowerCase();
-        return keywordMatch(text, keywords);
-      });
+      combined = combined.filter(a => matchArticle(a, keywords));
       const afterKeywordFilter = combined.length;
 
       const seenUrls = new Set();
@@ -690,10 +700,7 @@ module.exports = async function handler(req, res) {
       let combined = [...newsApiArts, ...googleNewsArts, ...gnewsioArts];
       const rawTotal = combined.length;
 
-      combined = combined.filter(a => {
-        const text = (a.title + ' ' + a.description).toLowerCase();
-        return keywordMatch(text, keywords);
-      });
+      combined = combined.filter(a => matchArticle(a, keywords));
       const afterKeywordFilter = combined.length;
 
       const qDateFrom = req.query.dateFrom;
@@ -775,10 +782,7 @@ module.exports = async function handler(req, res) {
         // WAJIB lolos filter kata kunci penuh di bawah ini. Jangan buat jalan pintas
         // khusus untuk Infonesia lagi (pernah ada bug: feed is_infonesia cuma dicek
         // mengandung "pln" doang, akibatnya berita PLN di luar Papua ikut kesedot).
-        let filtered = articles.filter(a => {
-          const text = (a.title + ' ' + a.description).toLowerCase();
-          return keywordMatch(text, keywords);
-        });
+        let filtered = articles.filter(a => matchArticle(a, keywords));
         // Sumber sitemap hanya memuat judul. Berita yang judulnya menyebut PLN/listrik tapi daerahnya
         // baru disebut di isi berita ikut diperiksa: ambil ringkasan halamannya (maks 8 per putaran).
         if (isSitemap) {
@@ -788,8 +792,7 @@ module.exports = async function handler(req, res) {
             const r = await FF.fetchText(a.url, { timeout: 4000, maxBytes: 600000 });
             if (!r.ok) return null;
             const description = FF.pageDescription(r.body);
-            const text = (a.title + ' ' + description).toLowerCase();
-            return keywordMatch(text, keywords) ? { ...a, description } : null;
+            return matchArticle({ ...a, description }, keywords) ? { ...a, description } : null;
           }));
           filtered = filtered.concat(fetched.filter(Boolean));
         }

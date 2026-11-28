@@ -172,25 +172,48 @@ Berikan analisis dalam format JSON:`;
 
 // ===== POST mode=check: cek batch URL mana yang sudah ada di database =====
 async function handleCheck(req, res) {
-  const { urls } = req.body || {};
+  const { urls, items } = req.body || {};
   if (!urls || !Array.isArray(urls) || !urls.length) {
     return res.status(400).json({ error: 'urls (array) wajib diisi' });
   }
   try {
+    const H = { 'apikey': SUPABASE_ANON_KEY, 'Authorization': `Bearer ${SUPABASE_ANON_KEY}` };
     const existing = new Set();
     const chunkSize = 50;
     for (let i = 0; i < urls.length; i += chunkSize) {
       const chunk = urls.slice(i, i + chunkSize);
       const list = chunk.map(u => `"${u.replace(/"/g, '\\"')}"`).join(',');
       const filterValue = `in.(${list})`;
-      const resp = await fetch(
-        `${SUPABASE_URL}/rest/v1/articles?select=url&url=${encodeURIComponent(filterValue)}`,
-        { headers: { 'apikey': SUPABASE_ANON_KEY, 'Authorization': `Bearer ${SUPABASE_ANON_KEY}` } }
-      );
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/articles?select=url&url=${encodeURIComponent(filterValue)}`, { headers: H });
       const data = await resp.json();
       if (Array.isArray(data)) data.forEach(row => existing.add(row.url));
     }
-    return res.status(200).json({ existing: Array.from(existing) });
+    // Berita yang SAMA tetapi URL-nya beda (mis. link Google News vs link asli): cocokkan judul + media.
+    // similar = { urlHasilPencarian: urlDiDatabase }
+    const similar = {};
+    const rest = Array.isArray(items) ? items.filter(x => x && x.url && !existing.has(x.url) && x.title) : [];
+    if (rest.length) {
+      const since = encodeURIComponent(new Date(Date.now() - 100 * 86400000).toISOString());
+      const byKey = new Map();
+      for (let off = 0; off < 4000; off += 1000) {
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/articles?select=url,title,source&hidden=not.is.true&published_at=gte.${since}&order=published_at.desc&limit=1000&offset=${off}`, { headers: H });
+        const rows = await r.json();
+        if (!Array.isArray(rows)) break;
+        rows.forEach(a => {
+          const k = DEDUP.titleKey(a.title); if (k.length < 15) return;
+          if (!byKey.has(k)) byKey.set(k, []);
+          byKey.get(k).push({ url: a.url, sk: DEDUP.sourceKey(a.source) });
+        });
+        if (rows.length < 1000) break;
+      }
+      rest.forEach(x => {
+        const k = DEDUP.titleKey(x.title); if (k.length < 15) return;
+        const sk = DEDUP.sourceKey(x.source);
+        const hit = (byKey.get(k) || []).find(c => DEDUP.sameOutlet(c.sk, sk));
+        if (hit) similar[x.url] = hit.url;
+      });
+    }
+    return res.status(200).json({ existing: Array.from(existing), similar });
   } catch (error) {
     return res.status(500).json({ error: error.message });
   }
@@ -478,17 +501,23 @@ async function handleCleanupApply(req, res) {
 async function findOutsideRegion(days) {
   const H = { 'apikey': SUPABASE_ANON_KEY, 'Authorization': `Bearer ${SUPABASE_ANON_KEY}` };
   const since = encodeURIComponent(new Date(Date.now() - days * 86400000).toISOString());
+  const PAPUA_OUTLET = /papua|jubi|cenderawasih|pasific|pasifik|tabura|radar (sorong|timika|jayapura|manokwari|merauke|biak)/i;
   const out = []; let scanned = 0;
+  // kandidat: sudah ditandai AI "luar wilayah", ATAU belum dianalisis sama sekali
+  const filter = 'hidden=not.is.true&and=(or(manual_locked.is.null,manual_locked.eq.false),or(geo_scope.eq.luar_wilayah,tone.is.null,tone.eq.))';
   for (let off = 0; off < 5000; off += 1000) {
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/articles?select=id,title,source,url,description,resume,published_at&hidden=not.is.true&or=(manual_locked.is.null,manual_locked.eq.false)&geo_scope=eq.luar_wilayah&published_at=gte.${since}&order=published_at.desc&limit=1000&offset=${off}`, { headers: H });
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/articles?select=id,title,source,url,description,resume,tone,geo_scope,published_at&${filter}&published_at=gte.${since}&order=published_at.desc&limit=1000&offset=${off}`, { headers: H });
     const rows = await r.json();
     if (!Array.isArray(rows)) throw new Error((rows && rows.message) || 'Gagal membaca data');
     scanned += rows.length;
     rows.forEach(a => {
       const text = (a.title + ' ' + (a.description || '') + ' ' + (a.resume || '')).toLowerCase();
-      // aman: kalau teks menyebut Papua / wilayah Papua mana pun, jangan disentuh
-      if (/(^|[^a-z])papua([^a-z]|$)/.test(text) || TAX.detectLocations(text).length) return;
-      out.push({ id: a.id, title: a.title, source: a.source, url: a.url, published_at: a.published_at });
+      // aman: kalau teks menyebut Papua / wilayah Papua mana pun, atau medianya berbasis Papua, jangan disentuh
+      if (/(^|[^a-z])papua([^a-z]|$)/.test(text) || TAX.detectLocations(text).length || PAPUA_OUTLET.test(a.source || '')) return;
+      const aiOutside = a.geo_scope === 'luar_wilayah';
+      // yang belum dianalisis: hanya kalau juga tidak menyebut PLN (berita PLN nasional tetap dipertahankan)
+      if (!aiOutside && /(^|[^a-z])pln([^a-z]|$)|persero/.test(text)) return;
+      out.push({ id: a.id, title: a.title, source: a.source, url: a.url, published_at: a.published_at, why: aiOutside ? 'ai' : 'belum' });
     });
     if (rows.length < 1000) break;
   }
