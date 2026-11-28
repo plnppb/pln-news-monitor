@@ -611,7 +611,7 @@
           <button class="br-btn" onclick="dupScan()">🔍 Cek duplikat</button>
           <div id="dupBox" style="margin-top:10px;font-size:12.5px"></div></div>
         <div class="set-card"><div class="set-title">🌏 Berita Luar Wilayah</div>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Mencari berita yang oleh AI ditandai "Luar wilayah UIW PPB" dan teksnya tidak menyebut Papua atau daerah Papua mana pun (mis. berita listrik dari Jawa yang terbawa pencarian). 120 hari terakhir. Disembunyikan, bukan dihapus; berita terkunci manual tidak disentuh.</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Mencari berita yang tidak menyebut Papua atau daerah Papua mana pun dan bukan dari media Papua (mis. berita listrik dari Jawa yang terbawa pencarian), baik yang sudah ditandai AI "Luar wilayah UIW PPB" maupun yang belum dianalisis dan tidak menyebut PLN. 120 hari terakhir. Disembunyikan, bukan dihapus; berita terkunci manual tidak disentuh.</div>
           <button class="br-btn" onclick="outScan()">🔍 Cek berita luar wilayah</button>
           <div id="outBox" style="margin-top:10px;font-size:12.5px"></div></div>
         <div class="set-card"><div class="set-title">🤖 Crawl & Analisis</div>
@@ -1658,19 +1658,13 @@ async function fetchNews() {
   let articles = [];
 
   if (newsApiData?.articles) {
-    newsApiData.articles.forEach(a => articles.push({...a, _source:'newsapi'}));
+    newsApiData.articles.forEach(a => pushLive(articles, {...a, _source:'newsapi'}));
   }
   if (gnewsData?.articles) {
-    gnewsData.articles.forEach(a => {
-      const isDup = articles.some(e => similarity(e.title,a.title)>0.85 && (e.source?.name||'')===(a.source?.name||''));
-      if (!isDup) articles.push({...a, _source:'gnews'});
-    });
+    gnewsData.articles.forEach(a => pushLive(articles, {...a, _source:'gnews'}));
   }
   if (gnewsioData?.articles) {
-    gnewsioData.articles.forEach(a => {
-      const isDup = articles.some(e => similarity(e.title,a.title)>0.85 && (e.source?.name||'')===(a.source?.name||''));
-      if (!isDup) articles.push({...a, _source:'gnewsio'});
-    });
+    gnewsioData.articles.forEach(a => pushLive(articles, {...a, _source:'gnewsio'}));
   }
 
   // Batch fetch RSS feeds (30 per batch to avoid overload)
@@ -1703,13 +1697,7 @@ async function fetchNews() {
       batchResults.forEach((result, i) => {
         const rssData = result.status === 'fulfilled' ? result.value : null;
         if (rssData?.articles) {
-          rssData.articles.forEach(a => {
-            const isDup = articles.some(e =>
-              similarity(e.title, a.title) > 0.85 &&
-              (e.source?.name || '') === (batch[i].name || '')
-            );
-            if (!isDup) articles.push({...a, _source: 'rss_' + batch[i].name, source: { name: batch[i].name }});
-          });
+          rssData.articles.forEach(a => pushLive(articles, {...a, _source: 'rss_' + batch[i].name, source: { name: batch[i].name }}));
         }
       });
 
@@ -1729,18 +1717,26 @@ async function fetchNews() {
 
   articles.sort((a,b) => new Date(b.publishedAt) - new Date(a.publishedAt));
 
-  // Cek mana yang sudah ada di database, biar kartu-nya nampilin ikon yang sesuai
+  // Cek mana yang sudah ada di database, biar kartu-nya nampilin ikon yang sesuai.
+  // Dicocokkan lewat URL, dan juga lewat judul + media (link Google News beda dengan link asli di database).
   try {
     const urls = articles.map(a => a.url).filter(Boolean);
     if (urls.length) {
       const checkResp = await fetch('/api/articles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'check', urls })
+        body: JSON.stringify({ mode: 'check', urls, items: articles.map(a => ({ url: a.url, title: a.title, source: a.source?.name || '' })) })
       });
       const checkData = await checkResp.json();
       const existingSet = new Set(checkData.existing || []);
-      articles.forEach(a => { if (existingSet.has(a.url)) a._fromDB = true; });
+      const similar = checkData.similar || {};
+      articles.forEach(a => {
+        if (existingSet.has(a.url)) a._fromDB = true;
+        else if (similar[a.url]) { a._liveUrl = a.url; a.url = similar[a.url]; a._fromDB = true; }
+      });
+      // dua hasil pencarian yang ternyata menunjuk ke satu berita di database: sisakan satu
+      const seenUrl = new Set();
+      articles = articles.filter(a => { if (!a.url) return true; if (seenUrl.has(a.url)) return false; seenUrl.add(a.url); return true; });
     }
   } catch (e) {
     // Kalau pengecekan gagal, biarkan semua tampil sebagai "belum tersimpan" — aman,
@@ -1765,6 +1761,35 @@ async function fetchNews() {
     document.getElementById('rssProgressWrap').classList.remove('show');
     document.getElementById('rssProgressFill').style.width = '0%';
   }, 2000);
+}
+
+function liveTitleKey(t) {
+  let x = String(t || '').toLowerCase();
+  const m = x.match(/^(.*\S)\s+[-|–—]\s+([^-|–—]{2,40})$/); // buang akhiran " - NamaMedia"
+  if (m) x = m[1];
+  return x.replace(/[^a-z0-9\s]/g, '').replace(/\s+/g, ' ').trim();
+}
+function liveSrcKey(s) { return String(s || '').toLowerCase().replace(/berita terkini|terkini|terbaru|\.com|\.id|\.co\.id|\.co|\.net|\.org|www\./g, '').replace(/[^a-z0-9]/g, ''); }
+function isLiveDup(e, a) {
+  const sa = liveSrcKey(e.source?.name), sb = liveSrcKey(a.source?.name);
+  const sameOutlet = sa === sb || (sa && sb && (sa.includes(sb) || sb.includes(sa)));
+  if (!sameOutlet) return false;
+  const ka = liveTitleKey(e.title), kb = liveTitleKey(a.title);
+  return (ka.length >= 15 && ka === kb) || similarity(e.title || '', a.title || '') > 0.85;
+}
+// Tambah ke daftar hasil pencarian tanpa menggandakan berita yang sama dari jalur berbeda.
+// Kalau yang sudah ada berupa link Google News dan yang baru punya link asli, pakai yang link asli.
+function pushLive(list, a) {
+  const i = list.findIndex(e => isLiveDup(e, a));
+  if (i < 0) { list.push(a); return; }
+  const isG = u => /news\.google\.com/.test(u || '');
+  if (isG(list[i].url) && !isG(a.url)) list[i] = Object.assign({}, a, { description: a.description || list[i].description });
+}
+// Deskripsi dari beberapa sumber (Google News) berupa HTML yang sudah di-escape: decode dulu, baru buang tag.
+function cleanDesc(d) {
+  let t = String(d || '');
+  for (let i = 0; i < 2; i++) { const el = document.createElement('textarea'); el.innerHTML = t; t = el.value; }
+  return t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function similarity(a, b) {
@@ -1799,7 +1824,7 @@ async function startAnalyzeAll() {
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ title: a.title||'', description: (a.description||'').replace(/<[^>]+>/g,'') }),
+        body: JSON.stringify({ title: a.title||'', description: cleanDesc(a.description) }),
         signal
       });
       const data = await res.json();
@@ -1860,7 +1885,7 @@ function renderCard(a, i) {
     : a._resume
       ? `<div class="card-resume">${a._resume}</div>`
       : a._analyzed ? ''
-      : `<div class="card-resume" style="font-style:italic;color:var(--muted)">${(a.description||'').replace(/<[^>]+>/g,'').substring(0,150)||'—'}</div>`;
+      : `<div class="card-resume" style="font-style:italic;color:var(--muted)">${spkEsc(cleanDesc(a.description).substring(0,150)) || '—'}</div>`;
 
   const spkChip = (raw, cls, icon) => parseSpokespersonField(raw).map(e =>
     `<span class="spk-badge ${cls}">${icon} <strong>${spkEsc(e.name)}</strong>${e.title ? ' · ' + spkEsc(e.title) : ''}</span>`).join('');
@@ -7129,7 +7154,7 @@ async function outScan() {
     if (d.error) throw new Error(d.error);
     if (!d.total) { box.innerHTML = '✅ Tidak ada berita luar wilayah dari ' + d.scanned + ' berita yang ditandai AI sebagai luar wilayah.'; return; }
     box.innerHTML = `<div style="margin-bottom:8px"><b>${d.total}</b> berita luar wilayah ditemukan (dari ${d.scanned} yang ditandai luar wilayah). Periksa contohnya dulu:</div>`
-      + d.sample.map(x => `<div style="border-left:3px solid #fdba74;padding:4px 8px;margin-bottom:6px;font-size:12px"><a href="${brEsc(x.url)}" target="_blank" rel="noopener">${brEsc(x.title)}</a><div style="color:var(--muted)">${brEsc(x.source || '')} · ${brStamp(x.published_at)}</div></div>`).join('')
+      + d.sample.map(x => `<div style="border-left:3px solid #fdba74;padding:4px 8px;margin-bottom:6px;font-size:12px"><a href="${brEsc(x.url)}" target="_blank" rel="noopener">${brEsc(x.title)}</a><div style="color:var(--muted)">${brEsc(x.source || '')} · ${brStamp(x.published_at)}${x.why === 'belum' ? ' · belum dianalisis' : ''}</div></div>`).join('')
       + (d.total > d.sample.length ? `<div style="color:var(--muted);font-size:11.5px">+ ${d.total - d.sample.length} berita lain</div>` : '')
       + `<button class="br-btn" style="margin-top:6px" onclick="outApply()">🙈 Sembunyikan ${d.total} berita</button>`;
   } catch (e) { box.innerHTML = '<span style="color:#b91c1c">Gagal: ' + brEsc(e.message) + '</span>'; }
