@@ -49,10 +49,13 @@ const PAPUA_OUTLET_RE = /jubi|cenderawasih|pasific|pasifik|tabura|seputar papua|
 //   bukan nama daerah berita itu sendiri.
 // - "pln" dianggap cocok juga kalau teksnya menyebut "listrik" (banyak berita
 //   soal kelistrikan Papua yang tidak literal menyebut "PLN").
+const LISTRIK_RE = /listrik|pln|padam|pemadaman|byarpet|blackout|gardu|trafo|kwh|token/;
 function keywordMatch(text, keywords, regionText) {
   return keywords.every(k => {
     if (k === 'papua') return matchesPapuaRegion(regionText != null ? regionText : text);
     if (k === 'pln') return text.includes('pln') || text.includes('listrik');
+    // "listrik" juga mencakup istilah yang dipakai media untuk berita yang sama (judul sering tanpa kata "listrik").
+    if (k === 'listrik') return LISTRIK_RE.test(text);
     return text.includes(k);
   });
 }
